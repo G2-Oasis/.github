@@ -1,0 +1,183 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# deps-scan.yml — dependências com falha de segurança conhecida (EP04-H1-T4)
+#
+# Descobre sozinho as linguagens do repositório e roda o que couber:
+#   - Go (go.mod):          govulncheck. Ele não traz gravidade; em troca, só
+#                           acusa a falha que o código de fato chama. Reprova
+#                           qualquer achado desse tipo.
+#   - Node (package-lock):  npm audit das dependências que vão para produção;
+#                           reprova Alta e Crítica (--audit-level=high).
+#   - Python (uv.lock ou requirements.txt): Trivy sobre a lista do que entra
+#                           na imagem; reprova Alta e Crítica. O pip-audit não
+#                           traz gravidade, por isso o Trivy aqui.
+#
+# Como chamar (vale chamar também em agenda: falha nova não espera PR):
+#
+#   on:
+#     pull_request:
+#     schedule:
+#       - cron: "0 6 * * 1"
+#   jobs:
+#     deps:
+#       uses: G2-Oasis/.github/.github/workflows/deps-scan.yml@main
+#       secrets: inherit
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: deps-scan
+
+on:
+  workflow_call:
+    inputs:
+      diretorio:
+        description: Pasta do projeto, relativa à raiz do repositório
+        type: string
+        default: "."
+      argumentos-export-python:
+        description: Argumentos do uv export que gera a lista do que entra na imagem
+        type: string
+        default: --frozen --no-dev --no-hashes
+      modo-aviso:
+        description: Mostra os problemas sem reprovar (modo da migração)
+        type: boolean
+        default: false
+    secrets:
+      GH_TOKEN:
+        description: Token para baixar módulos privados da G2-Oasis (Go)
+        required: false
+      NPM_PKG_TOKEN:
+        description: Token de leitura do GitHub Packages (@g2-oasis/*)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  GOVULNCHECK_VERSAO: v1.11.0
+  TRIVY_VERSAO: "0.77.0"
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+jobs:
+  deps:
+    name: dependências vulneráveis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.diretorio }}
+    env:
+      GOPRIVATE: github.com/G2-Oasis/*
+      GONOSUMDB: github.com/G2-Oasis/*
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Linguagens do repositório
+        id: ling
+        run: |
+          [ -f go.mod ] && echo "go=true" >> "$GITHUB_OUTPUT"
+          [ -f package-lock.json ] && echo "node=true" >> "$GITHUB_OUTPUT"
+          if [ -f uv.lock ]; then echo "python=uv" >> "$GITHUB_OUTPUT"
+          elif [ -f requirements.txt ]; then echo "python=requirements" >> "$GITHUB_OUTPUT"; fi
+          ls go.mod package-lock.json uv.lock requirements.txt 2>/dev/null || echo "nenhum arquivo de dependências reconhecido"
+
+      # ── Go ────────────────────────────────────────────────────────────────
+      - name: Instala o Go
+        if: ${{ steps.ling.outputs.go == 'true' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ inputs.diretorio }}/go.mod
+          cache: true
+          cache-dependency-path: ${{ inputs.diretorio }}/go.sum
+
+      - name: Acesso aos módulos privados
+        if: ${{ steps.ling.outputs.go == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+
+      - name: govulncheck
+        id: go
+        if: ${{ !cancelled() && steps.ling.outputs.go == 'true' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSAO}" ./...
+
+      # ── Node ──────────────────────────────────────────────────────────────
+      - name: Instala o Node
+        if: ${{ !cancelled() && steps.ling.outputs.node == 'true' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: npm audit (Alta e Crítica)
+        id: node
+        if: ${{ !cancelled() && steps.ling.outputs.node == 'true' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PKG_TOKEN }}
+        run: npm audit --omit=dev --audit-level=high
+
+      # ── Python ────────────────────────────────────────────────────────────
+      - name: Instala o uv
+        if: ${{ !cancelled() && steps.ling.outputs.python == 'uv' }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Lista do que entra na imagem (Python)
+        if: ${{ !cancelled() && steps.ling.outputs.python != '' }}
+        env:
+          TIPO: ${{ steps.ling.outputs.python }}
+          ARGS: ${{ inputs.argumentos-export-python }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/python-deps"
+          if [ "$TIPO" = "uv" ]; then
+            # shellcheck disable=SC2086 # ARGS é uma lista de argumentos
+            uv export $ARGS -o "${RUNNER_TEMP}/python-deps/requirements.txt"
+          else
+            cp requirements.txt "${RUNNER_TEMP}/python-deps/requirements.txt"
+          fi
+          wc -l < "${RUNNER_TEMP}/python-deps/requirements.txt" | xargs echo "pacotes na lista:"
+
+      - name: Instala o Trivy
+        if: ${{ !cancelled() && steps.ling.outputs.python != '' }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          arq="trivy_${TRIVY_VERSAO}_Linux-64bit.tar.gz"
+          curl -sSfL -o "$arq" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSAO}/${arq}"
+          echo "${TRIVY_SHA256}  ${arq}" | sha256sum -c -
+          tar -xzf "$arq" trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+          trivy --version
+
+      - name: Trivy (Python, Alta e Crítica)
+        id: python
+        if: ${{ !cancelled() && steps.ling.outputs.python != '' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        run: |
+          trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
+            --no-progress "${RUNNER_TEMP}/python-deps"
+
+      - name: Resumo
+        if: always()
+        env:
+          R_GO: ${{ steps.go.outcome }}
+          R_NODE: ${{ steps.node.outcome }}
+          R_PY: ${{ steps.python.outcome }}
+          AVISO: ${{ inputs.modo-aviso }}
+        run: |
+          r() { case "$1" in success) echo "ok";; skipped|"") echo "não se aplica";; *) echo "**falhou**";; esac; }
+          {
+            echo "## deps-scan"
+            [ "$AVISO" = "true" ] && echo "_Modo aviso: as falhas aparecem aqui, mas não reprovam._"
+            echo ""
+            echo "| Linguagem | Ferramenta | Resultado |"
+            echo "|---|---|---|"
+            echo "| Go | govulncheck | $(r "$R_GO") |"
+            echo "| Node | npm audit (Alta e Crítica) | $(r "$R_NODE") |"
+            echo "| Python | Trivy (Alta e Crítica) | $(r "$R_PY") |"
+          } >> "$GITHUB_STEP_SUMMARY"

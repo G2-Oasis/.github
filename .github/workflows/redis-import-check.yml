@@ -1,0 +1,196 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# redis-import-check.yml — Redis só pelo pkg-utils (EP04-H1-T9, regra R34)
+#
+# Toda leitura e gravação no Redis passa pela função única do pkg-utils, que
+# põe o cliente na chave. Usar o cliente do Redis direto deixa um cliente ler
+# a chave do outro. Este check recusa:
+#   - Go:     import de github.com/redis/go-redis ou github.com/go-redis/redis
+#             (depguard, pelo golangci-lint)
+#   - Python: import redis / from redis ...
+#   - Node:   dependência ioredis, redis ou @redis/* no package.json
+#
+# O próprio pkg-utils, dono da função, não chama este check.
+#
+# Como chamar:
+#
+#   jobs:
+#     redis:
+#       uses: G2-Oasis/.github/.github/workflows/redis-import-check.yml@main
+#       secrets: inherit
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: redis-import-check
+
+on:
+  workflow_call:
+    inputs:
+      diretorio:
+        description: Pasta do projeto, relativa à raiz do repositório
+        type: string
+        default: "."
+      excecoes:
+        description: >-
+          Caminhos liberados, um glob por linha, relativos a `diretorio`
+          (ex. testes que sobem um Redis de verdade). Cada exceção precisa de motivo no PR.
+        type: string
+        default: ""
+      modo-aviso:
+        description: Mostra os problemas sem reprovar (modo da migração)
+        type: boolean
+        default: false
+    secrets:
+      GH_TOKEN:
+        description: Token para baixar módulos privados da G2-Oasis (Go)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  GOLANGCI_LINT_VERSAO: "2.16.0"
+  GOLANGCI_LINT_SHA256: 9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758
+
+jobs:
+  redis:
+    name: Redis só pelo pkg-utils (R34)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.diretorio }}
+    env:
+      GOPRIVATE: github.com/G2-Oasis/*
+      GONOSUMDB: github.com/G2-Oasis/*
+      GIT_TERMINAL_PROMPT: "0"
+      EXCECOES: ${{ inputs.excecoes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Linguagens do repositório
+        id: ling
+        run: |
+          [ -f go.mod ] && echo "go=true" >> "$GITHUB_OUTPUT"
+          [ -f package.json ] && echo "node=true" >> "$GITHUB_OUTPUT"
+          if git ls-files -- '*.py' | grep -q .; then echo "python=true" >> "$GITHUB_OUTPUT"; fi
+          true
+
+      # ── Go: depguard ──────────────────────────────────────────────────────
+      - name: Instala o Go
+        if: ${{ steps.ling.outputs.go == 'true' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ inputs.diretorio }}/go.mod
+          cache: true
+          cache-dependency-path: ${{ inputs.diretorio }}/go.sum
+
+      - name: Acesso aos módulos privados
+        if: ${{ steps.ling.outputs.go == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+
+      - name: Instala o golangci-lint
+        if: ${{ steps.ling.outputs.go == 'true' }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          arq="golangci-lint-${GOLANGCI_LINT_VERSAO}-linux-amd64.tar.gz"
+          curl -sSfL -o "$arq" "https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_LINT_VERSAO}/${arq}"
+          echo "${GOLANGCI_LINT_SHA256}  ${arq}" | sha256sum -c -
+          tar -xzf "$arq"
+          sudo install -m 0755 "golangci-lint-${GOLANGCI_LINT_VERSAO}-linux-amd64/golangci-lint" /usr/local/bin/golangci-lint
+
+      - name: Go — depguard
+        id: go
+        if: ${{ !cancelled() && steps.ling.outputs.go == 'true' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        run: |
+          set -euo pipefail
+          cfg="${RUNNER_TEMP}/golangci-redis.yml"
+          {
+            echo 'version: "2"'
+            echo 'linters:'
+            echo '  default: none'
+            echo '  enable: [depguard]'
+            echo '  settings:'
+            echo '    depguard:'
+            echo '      rules:'
+            echo '        redis-so-pelo-pkg-utils:'
+            echo '          files:'
+            echo '            - "$all"'
+            while IFS= read -r e; do
+              [ -n "$e" ] && printf '            - "!**/%s"\n' "$e"
+            done <<< "$EXCECOES"
+            echo '          deny:'
+            echo '            - pkg: github.com/redis/go-redis'
+            echo '              desc: "R34: Redis só pela função única do pkg-utils, que põe o cliente na chave"'
+            echo '            - pkg: github.com/go-redis/redis'
+            echo '              desc: "R34: Redis só pela função única do pkg-utils, que põe o cliente na chave"'
+          } > "$cfg"
+          go mod download
+          golangci-lint run -c "$cfg" ./...
+
+      # ── Python ────────────────────────────────────────────────────────────
+      - name: Python — import do redis
+        id: python
+        if: ${{ !cancelled() && steps.ling.outputs.python == 'true' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        run: |
+          set -euo pipefail
+          excl=()
+          while IFS= read -r e; do [ -n "$e" ] && excl+=(":!:${e}"); done <<< "$EXCECOES"
+          achados=$(git ls-files -- '*.py' "${excl[@]}" \
+            | xargs -r grep -nE '^[[:space:]]*(import[[:space:]]+redis([[:space:].,]|$)|from[[:space:]]+redis([[:space:].]|$))' || true)
+          if [ -n "$achados" ]; then
+            echo "$achados" | while IFS=: read -r arq linha _; do
+              echo "::error file=${arq},line=${linha}::R34: Redis direto. Use a função única do pkg-utils, que põe o cliente na chave."
+            done
+            exit 1
+          fi
+          echo "nenhum import direto do redis"
+
+      # ── Node ──────────────────────────────────────────────────────────────
+      - name: Node — dependência do Redis
+        id: node
+        if: ${{ !cancelled() && steps.ling.outputs.node == 'true' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        run: |
+          set -euo pipefail
+          achados=$(node -e '
+            const p = require("./package.json");
+            const todas = {...p.dependencies, ...p.devDependencies, ...p.optionalDependencies, ...p.peerDependencies};
+            const ruins = Object.keys(todas).filter(n => n === "ioredis" || n === "redis" || n.startsWith("@redis/"));
+            console.log(ruins.join("\n"));
+          ')
+          if [ -n "$achados" ]; then
+            echo "$achados" | while read -r d; do
+              echo "::error file=package.json::R34: dependência ${d}. Redis só pelo pkg-utils, que põe o cliente na chave."
+            done
+            exit 1
+          fi
+          echo "nenhuma dependência do Redis no package.json"
+
+      - name: Resumo
+        if: always()
+        env:
+          R_GO: ${{ steps.go.outcome }}
+          R_PY: ${{ steps.python.outcome }}
+          R_NODE: ${{ steps.node.outcome }}
+          AVISO: ${{ inputs.modo-aviso }}
+        run: |
+          r() { case "$1" in success) echo "ok";; skipped|"") echo "não se aplica";; *) echo "**falhou**";; esac; }
+          {
+            echo "## Redis só pelo pkg-utils (R34)"
+            [ "$AVISO" = "true" ] && echo "_Modo aviso: as falhas aparecem aqui, mas não reprovam._"
+            echo ""
+            echo "| Linguagem | Resultado |"
+            echo "|---|---|"
+            echo "| Go (depguard) | $(r "$R_GO") |"
+            echo "| Python | $(r "$R_PY") |"
+            echo "| Node | $(r "$R_NODE") |"
+          } >> "$GITHUB_STEP_SUMMARY"

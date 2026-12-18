@@ -1,0 +1,156 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# image-scan.yml — Trivy na imagem antes de publicar (EP04-H1-T5)
+#
+# Monta a imagem a partir do Dockerfile, sem publicar, e reprova se houver
+# falha Crítica. Por padrão ignora a falha que ainda não tem correção
+# publicada: check que não tem como passar ensina o time a ignorar o vermelho.
+#
+# Como chamar (antes do job que publica a imagem):
+#
+#   jobs:
+#     imagem:
+#       uses: G2-Oasis/.github/.github/workflows/image-scan.yml@main
+#       with:
+#         dockerfile: Dockerfile
+#         passar-gh-token: true
+#       secrets: inherit
+#     publicar:
+#       needs: imagem
+#       ...
+#
+# Com `passar-gh-token: true`, o GH_TOKEN entra no build como segredo do
+# BuildKit (id=gh_token), e não como build-arg: build-arg fica gravado na
+# imagem. No Dockerfile: RUN --mount=type=secret,id=gh_token ...
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: image-scan
+
+on:
+  workflow_call:
+    inputs:
+      contexto:
+        description: Contexto do docker build, relativo à raiz do repositório
+        type: string
+        default: "."
+      dockerfile:
+        description: Caminho do Dockerfile, relativo à raiz do repositório
+        type: string
+        default: Dockerfile
+      build-args:
+        description: Build args, um NOME=valor por linha (nada secreto aqui)
+        type: string
+        default: ""
+      passar-gh-token:
+        description: Passa o GH_TOKEN ao build como segredo do BuildKit (id=gh_token)
+        type: boolean
+        default: false
+      gravidade:
+        description: Gravidades que reprovam
+        type: string
+        default: CRITICAL
+      ignorar-sem-correcao:
+        description: Ignora falhas que ainda não têm correção publicada
+        type: boolean
+        default: true
+      modo-aviso:
+        description: Mostra os problemas sem reprovar (modo da migração)
+        type: boolean
+        default: false
+    secrets:
+      GH_TOKEN:
+        description: Token para baixar módulos privados no build
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  TRIVY_VERSAO: "0.77.0"
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+jobs:
+  imagem:
+    name: Trivy na imagem
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      IMAGEM: oasis-ci/imagem:${{ github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Instala o Trivy
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          arq="trivy_${TRIVY_VERSAO}_Linux-64bit.tar.gz"
+          curl -sSfL -o "$arq" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSAO}/${arq}"
+          echo "${TRIVY_SHA256}  ${arq}" | sha256sum -c -
+          tar -xzf "$arq" trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+          trivy --version
+
+      - name: Monta a imagem (sem publicar)
+        env:
+          CONTEXTO: ${{ inputs.contexto }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+          PASSAR_TOKEN: ${{ inputs.passar-gh-token }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(build -f "$DOCKERFILE" -t "$IMAGEM")
+          while IFS= read -r linha; do
+            [ -n "$linha" ] && args+=(--build-arg "$linha")
+          done <<< "$BUILD_ARGS"
+          if [ "$PASSAR_TOKEN" = "true" ]; then
+            if [ -z "${GH_TOKEN:-}" ]; then
+              echo "::error::passar-gh-token está ligado, mas o GH_TOKEN não chegou (use secrets: inherit)"
+              exit 1
+            fi
+            args+=(--secret id=gh_token,env=GH_TOKEN)
+          fi
+          DOCKER_BUILDKIT=1 docker "${args[@]}" "$CONTEXTO"
+
+      - name: Trivy
+        id: trivy
+        continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          GRAVIDADE: ${{ inputs.gravidade }}
+          SEM_CORRECAO: ${{ inputs.ignorar-sem-correcao }}
+        run: |
+          set -euo pipefail
+          args=(image --scanners vuln --severity "$GRAVIDADE" --no-progress)
+          [ "$SEM_CORRECAO" = "true" ] && args+=(--ignore-unfixed)
+          # Relatório completo como artefato, e a tabela no log.
+          trivy "${args[@]}" --format json --output "${RUNNER_TEMP}/trivy.json" "$IMAGEM"
+          trivy "${args[@]}" --exit-code 1 "$IMAGEM"
+
+      - name: Guarda o relatório
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-imagem
+          path: ${{ runner.temp }}/trivy.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Resumo
+        if: always()
+        env:
+          R_TRIVY: ${{ steps.trivy.outcome }}
+          GRAVIDADE: ${{ inputs.gravidade }}
+          AVISO: ${{ inputs.modo-aviso }}
+        run: |
+          r() { case "$1" in success) echo "ok";; skipped|"") echo "não rodou";; *) echo "**falhou**";; esac; }
+          {
+            echo "## image-scan"
+            [ "$AVISO" = "true" ] && echo "_Modo aviso: as falhas aparecem aqui, mas não reprovam._"
+            echo ""
+            echo "| Passo | Resultado |"
+            echo "|---|---|"
+            echo "| Trivy ($GRAVIDADE) | $(r "$R_TRIVY") |"
+          } >> "$GITHUB_STEP_SUMMARY"
