@@ -80,3 +80,22 @@ jobs:
 ```
 
 As entradas de cada workflow estão descritas no cabeçalho e no bloco `workflow_call` do próprio arquivo.
+
+## Calendário do modo aviso
+
+Cada verificação entra em modo aviso (`modo-aviso: true`) quando o repositório passa a chamá-la. Na data abaixo, o repositório tira o `modo-aviso` e o check vira obrigatório na proteção da `develop` e da `main` (EP04-H2-T6). Datas tiradas das sprints do plano da base de SaaS.
+
+| Verificação | Em aviso a partir de | Bloqueia a partir de |
+| --- | --- | --- |
+| `go-ci` | Piloto no TMFC028 na S3 (21/12/2026); demais na S4 (04/01/2027) | 01/02/2027 (S6) |
+| `front-ci` | S4 (04/01/2027) | 01/02/2027 (S6) |
+| `python-ci` | S4 (04/01/2027) | 01/02/2027 (S6) |
+| `deps-scan` | Piloto na S3; demais na S4 | 01/02/2027 (S6) |
+| `image-scan` | Piloto na S3; demais na S4 | 01/02/2027 (S6) |
+| `redis-import-check` (R34) | S4 (04/01/2027) | 18/01/2027 (duas semanas de aviso) |
+| `isolation` | Ainda não criado (depende do cache com cliente, EP08) | A definir quando for criado |
+| `contract-diff` | Ainda não criado (depende da lista de consumidores, EP12); ligado na S6 | Depois do 1º cliente em Produção |
+| `manifest-check` | Ainda não criado (depende do modelo do manifesto, EP12) | A definir quando for criado |
+| `deploy` | Ainda não criado (depende dos espaços, EP05) | Não tem modo aviso: é a publicação |
+
+Repositório que não conseguir sair do aviso na data abre uma issue com o motivo e a nova data; o check segue em aviso só nele.
