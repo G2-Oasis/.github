@@ -152,11 +152,15 @@ jobs:
         id: gofmt
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          DIRETORIO: ${{ inputs.diretorio }}
         run: |
+          prefixo="${DIRETORIO#./}"; prefixo="${prefixo%/}"
+          if [ -z "$prefixo" ] || [ "$prefixo" = "." ]; then prefixo=""; else prefixo="${prefixo}/"; fi
           fora=$(git ls-files -- '*.go' ':!:vendor/**' | xargs -r gofmt -l)
           if [ -n "$fora" ]; then
             while IFS= read -r arq; do
-              echo "::error file=${arq}::arquivo fora do gofmt; rode: gofmt -w ${arq}"
+              echo "::error file=${prefixo}${arq}::arquivo fora do gofmt; rode: gofmt -w ${arq}"
             done <<< "$fora"
             exit 1
           fi
@@ -223,6 +227,13 @@ jobs:
                 - vendor
           EOF
             echo "usando a configuração padrão da organização"
+            # O pkg-utils é o dono da função única do Redis: a regra R34 não
+            # vale para ele. Sem regra, o depguard cai na regra padrão dele
+            # (só biblioteca padrão), então ali o depguard sai da lista.
+            if [ "$(go list -m)" = "github.com/G2-Oasis/pkg-utils" ]; then
+              sed -i '/^    - depguard$/d' "$cfg"
+              echo "pkg-utils: depguard desligado (é o dono do Redis)"
+            fi
           fi
           args=(run -c "$cfg" ./...)
           if [ "$SO_O_NOVO" = "true" ]; then
@@ -284,8 +295,12 @@ jobs:
               for (k in visto) { split(k, p, SUBSEP); t[p[1]]+=stm[k]; if (cob[k]) c[p[1]]+=stm[k] }
               print "| Arquivo | Cobertura |"; print "|---|---|"
               for (f in t) { tot+=t[f]; ctot+=c[f]; printf "| %s | %.1f%% |\n", f, 100*c[f]/t[f] }
-              for (f in quer) if (!(f in t)) printf "| %s | sem teste que passe por ele |\n", f
-              pct = tot ? 100*ctot/tot : 0
+              for (f in quer) if (!(f in t)) printf "| %s | só declarações, não se aplica |\n", f
+              if (tot == 0) {
+                print "\nOs arquivos mudados só têm declarações (tipos, interfaces, constantes): cobertura não se aplica."
+                exit 0
+              }
+              pct = 100*ctot/tot
               printf "\n**Total dos arquivos mudados: %.1f%%** (mínimo: %s%%)\n", pct, minima
               if (minima > 0 && pct < minima) { print "::error::cobertura do código novo abaixo do mínimo" > "/dev/stderr"; exit 1 }
             }' "$perfil" | tee -a "$GITHUB_STEP_SUMMARY"

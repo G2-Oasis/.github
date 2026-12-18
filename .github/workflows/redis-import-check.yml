@@ -6,8 +6,9 @@
 # a chave do outro. Este check recusa:
 #   - Go:     import de github.com/redis/go-redis ou github.com/go-redis/redis
 #             (depguard, pelo golangci-lint)
-#   - Python: import redis / from redis ...
-#   - Node:   dependência ioredis, redis ou @redis/* no package.json
+#   - Python: import do redis, lido pela árvore do código (import os, redis
+#             também conta)
+#   - Node:   dependência ioredis, redis ou @redis/* em qualquer package.json
 #
 # O próprio pkg-utils, dono da função, não chama este check.
 #
@@ -72,7 +73,7 @@ jobs:
         id: ling
         run: |
           [ -f go.mod ] && echo "go=true" >> "$GITHUB_OUTPUT"
-          [ -f package.json ] && echo "node=true" >> "$GITHUB_OUTPUT"
+          if git ls-files -- 'package.json' '**/package.json' | grep -q .; then echo "node=true" >> "$GITHUB_OUTPUT"; fi
           if git ls-files -- '*.py' | grep -q .; then echo "python=true" >> "$GITHUB_OUTPUT"; fi
           true
 
@@ -144,15 +145,46 @@ jobs:
           set -euo pipefail
           excl=()
           while IFS= read -r e; do [ -n "$e" ] && excl+=(":!:${e}"); done <<< "$EXCECOES"
-          achados=$(git ls-files -- '*.py' "${excl[@]}" \
-            | xargs -r grep -nE '^[[:space:]]*(import[[:space:]]+redis([[:space:].,]|$)|from[[:space:]]+redis([[:space:].]|$))' || true)
-          if [ -n "$achados" ]; then
-            echo "$achados" | while IFS=: read -r arq linha _; do
-              echo "::error file=${arq},line=${linha}::R34: Redis direto. Use a função única do pkg-utils, que põe o cliente na chave."
-            done
-            exit 1
-          fi
-          echo "nenhum import direto do redis"
+          git ls-files -- '*.py' "${excl[@]}" > "${RUNNER_TEMP}/py.txt"
+          # Lê a árvore de cada arquivo, e não o texto: pega `import os, redis`,
+          # `from redis.asyncio import Redis`, import dentro de função e
+          # `importlib.import_module("redis")` com o nome escrito no código.
+          python3 -I - "${RUNNER_TEMP}/py.txt" <<'PY'
+          import ast, sys
+
+          MSG = "R34: Redis direto. Use a função única do pkg-utils, que põe o cliente na chave."
+
+          def e_redis(nome):
+              return nome == "redis" or nome.startswith("redis.")
+
+          achados = 0
+          for arq in open(sys.argv[1], encoding="utf-8").read().splitlines():
+              try:
+                  arvore = ast.parse(open(arq, "rb").read(), filename=arq)
+              except (SyntaxError, ValueError) as erro:
+                  print(f"::warning file={arq}::não deu para ler o arquivo ({erro.__class__.__name__}); conferir à mão")
+                  continue
+              for no in ast.walk(arvore):
+                  linhas = []
+                  if isinstance(no, ast.Import):
+                      linhas = [no.lineno for a in no.names if e_redis(a.name)]
+                  elif isinstance(no, ast.ImportFrom):
+                      if no.level == 0 and no.module and e_redis(no.module):
+                          linhas = [no.lineno]
+                  elif isinstance(no, ast.Call) and no.args:
+                      f = no.func
+                      nome_f = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+                      a0 = no.args[0]
+                      if nome_f in ("import_module", "__import__") and isinstance(a0, ast.Constant) \
+                              and isinstance(a0.value, str) and e_redis(a0.value):
+                          linhas = [no.lineno]
+                  for ln in linhas:
+                      print(f"::error file={arq},line={ln}::{MSG}")
+                      achados += 1
+          if achados:
+              sys.exit(1)
+          print("nenhum import direto do redis")
+          PY
 
       # ── Node ──────────────────────────────────────────────────────────────
       - name: Node — dependência do Redis
@@ -161,19 +193,26 @@ jobs:
         continue-on-error: ${{ inputs.modo-aviso }}
         run: |
           set -euo pipefail
-          achados=$(node -e '
-            const p = require("./package.json");
+          excl=()
+          while IFS= read -r e; do [ -n "$e" ] && excl+=(":!:${e}"); done <<< "$EXCECOES"
+          git ls-files -- 'package.json' '**/package.json' "${excl[@]}" > "${RUNNER_TEMP}/pkg.txt"
+          node - "${RUNNER_TEMP}/pkg.txt" <<'JS'
+          const fs = require("fs");
+          const MSG = "Redis só pelo pkg-utils, que põe o cliente na chave.";
+          let achados = 0;
+          for (const arq of fs.readFileSync(process.argv[2], "utf8").split("\n").filter(Boolean)) {
+            const p = JSON.parse(fs.readFileSync(arq, "utf8"));
             const todas = {...p.dependencies, ...p.devDependencies, ...p.optionalDependencies, ...p.peerDependencies};
-            const ruins = Object.keys(todas).filter(n => n === "ioredis" || n === "redis" || n.startsWith("@redis/"));
-            console.log(ruins.join("\n"));
-          ')
-          if [ -n "$achados" ]; then
-            echo "$achados" | while read -r d; do
-              echo "::error file=package.json::R34: dependência ${d}. Redis só pelo pkg-utils, que põe o cliente na chave."
-            done
-            exit 1
-          fi
-          echo "nenhuma dependência do Redis no package.json"
+            for (const d of Object.keys(todas)) {
+              if (d === "ioredis" || d === "redis" || d.startsWith("@redis/")) {
+                console.log(`::error file=${arq}::R34: dependência ${d}. ${MSG}`);
+                achados++;
+              }
+            }
+          }
+          if (achados) process.exit(1);
+          console.log("nenhuma dependência do Redis nos package.json");
+          JS
 
       - name: Resumo
         if: always()
