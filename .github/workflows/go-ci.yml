@@ -1,0 +1,315 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# go-ci.yml — portão comum dos componentes em Go (EP04-H1-T1)
+#
+# O que roda, nesta ordem, e todos rodam mesmo que um anterior falhe, para que
+# uma rodada mostre tudo o que está errado:
+#   1. gofmt            — arquivo fora do formato reprova
+#   2. go vet
+#   3. golangci-lint    — com gosec e depguard. Em PR, cobra só o que o PR
+#                         acrescentou (--new-from-merge-base): dívida antiga
+#                         não vira pedágio de quem encosta no arquivo
+#   4. go test -race    — contra um PostgreSQL de verdade (service container),
+#                         para os testes de integração não pularem em silêncio
+#   5. cobertura do código novo — em PR, a cobertura dos arquivos .go que o PR
+#                         mudou; reprova abaixo de `cobertura-minima` (0 = só mostra)
+#
+# Como chamar (no repositório do componente):
+#
+#   jobs:
+#     go:
+#       uses: G2-Oasis/.github/.github/workflows/go-ci.yml@main
+#       with:
+#         variaveis-dsn: TMFC028_TEST_DSN
+#       secrets: inherit
+#
+# Segredo opcional: GH_TOKEN, para baixar os módulos privados da organização
+# (pkg-utils). Com `secrets: inherit` ele vem do repositório que chama.
+#
+# Modo aviso: com `modo-aviso: true` os passos rodam, mostram o problema e não
+# reprovam. É o modo da migração (EP04-H2); ao sair dele, o check vira
+# obrigatório (EP04-H2-T6).
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: go-ci
+
+on:
+  workflow_call:
+    inputs:
+      diretorio:
+        description: Pasta do módulo Go, relativa à raiz do repositório
+        type: string
+        default: "."
+      arquivo-versao-go:
+        description: Arquivo de onde sai a versão do Go (relativo a `diretorio`)
+        type: string
+        default: go.mod
+      tags-de-teste:
+        description: Build tags do go test (ex. integration)
+        type: string
+        default: ""
+      variaveis-dsn:
+        description: >-
+          Nomes das variáveis de ambiente que os testes leem para achar o
+          PostgreSQL, separados por espaço (ex. "TMFC028_TEST_DSN TENANTDB_TEST_DSN")
+        type: string
+        default: "TEST_DSN"
+      imagem-postgres:
+        description: Imagem do PostgreSQL dos testes
+        type: string
+        default: postgres:16-alpine
+      cobertura-minima:
+        description: Cobertura mínima (%) dos arquivos .go mudados no PR; 0 só mostra
+        type: number
+        default: 0
+      lint-so-o-novo:
+        description: Em PR, o golangci-lint cobra só os problemas que o PR acrescentou
+        type: boolean
+        default: true
+      modo-aviso:
+        description: Mostra os problemas sem reprovar (modo da migração)
+        type: boolean
+        default: false
+    secrets:
+      GH_TOKEN:
+        description: Token para baixar módulos privados da G2-Oasis
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  GOLANGCI_LINT_VERSAO: "2.16.0"
+  GOLANGCI_LINT_SHA256: 9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758
+
+jobs:
+  go:
+    name: gofmt · vet · lint · testes · cobertura
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.diretorio }}
+    services:
+      postgres:
+        image: ${{ inputs.imagem-postgres }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: oasis_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      GOPRIVATE: github.com/G2-Oasis/*
+      GONOSUMDB: github.com/G2-Oasis/*
+      GIT_TERMINAL_PROMPT: "0"
+      # O Postgres de teste não tem TLS; o pkg-utils >= v0.11.0 exige TLS fora
+      # do ambiente local, então os testes precisam dizer que aqui não tem.
+      DB_SSLMODE: disable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # O lint do PR compara com a base; sem o histórico não há base.
+          fetch-depth: 0
+
+      - name: Instala o Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ inputs.diretorio }}/${{ inputs.arquivo-versao-go }}
+          cache: true
+          cache-dependency-path: ${{ inputs.diretorio }}/go.sum
+
+      - name: Acesso aos módulos privados
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          else
+            echo "::notice::sem GH_TOKEN: módulos privados da G2-Oasis não vão baixar"
+          fi
+
+      - name: Baixa os módulos
+        id: setup
+        run: go mod download
+
+      - name: Variáveis do banco de teste
+        env:
+          VARIAVEIS_DSN: ${{ inputs.variaveis-dsn }}
+        run: |
+          dsn="postgres://postgres:postgres@127.0.0.1:5432/oasis_test?sslmode=disable"
+          for v in $VARIAVEIS_DSN; do
+            echo "${v}=${dsn}" >> "$GITHUB_ENV"
+          done
+
+      - name: gofmt
+        id: gofmt
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        run: |
+          fora=$(git ls-files -- '*.go' ':!:vendor/**' | xargs -r gofmt -l)
+          if [ -n "$fora" ]; then
+            while IFS= read -r arq; do
+              echo "::error file=${arq}::arquivo fora do gofmt; rode: gofmt -w ${arq}"
+            done <<< "$fora"
+            exit 1
+          fi
+
+      - name: go vet
+        id: vet
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        run: go vet ./...
+
+      - name: Instala o golangci-lint
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          arq="golangci-lint-${GOLANGCI_LINT_VERSAO}-linux-amd64.tar.gz"
+          curl -sSfL -o "$arq" "https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_LINT_VERSAO}/${arq}"
+          echo "${GOLANGCI_LINT_SHA256}  ${arq}" | sha256sum -c -
+          tar -xzf "$arq"
+          sudo install -m 0755 "golangci-lint-${GOLANGCI_LINT_VERSAO}-linux-amd64/golangci-lint" /usr/local/bin/golangci-lint
+          golangci-lint version
+
+      - name: golangci-lint (gosec e depguard)
+        id: lint
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          SO_O_NOVO: ${{ inputs.lint-so-o-novo && github.event_name == 'pull_request' }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          # Repositório com .golangci.yml próprio usa o dele. Sem ele, vale o
+          # padrão da organização abaixo.
+          if ls .golangci.y*ml >/dev/null 2>&1; then
+            cfg=$(ls .golangci.y*ml | head -1)
+            echo "usando a configuração do repositório: $cfg"
+          else
+            cfg="${RUNNER_TEMP}/golangci-oasis.yml"
+            cat > "$cfg" <<'EOF'
+          version: "2"
+          linters:
+            default: none
+            enable:
+              - govet
+              - staticcheck
+              - errcheck
+              - ineffassign
+              - unused
+              - gosec
+              - depguard
+            settings:
+              depguard:
+                rules:
+                  redis-so-pelo-pkg-utils:
+                    files:
+                      - "$all"
+                    deny:
+                      - pkg: github.com/redis/go-redis
+                        desc: "R34: Redis só pela função única do pkg-utils, que põe o cliente na chave"
+                      - pkg: github.com/go-redis/redis
+                        desc: "R34: Redis só pela função única do pkg-utils, que põe o cliente na chave"
+            exclusions:
+              paths:
+                - vendor
+          EOF
+            echo "usando a configuração padrão da organização"
+          fi
+          args=(run -c "$cfg" ./...)
+          if [ "$SO_O_NOVO" = "true" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            args+=(--new-from-merge-base "origin/${BASE_REF}")
+            echo "PR: cobrando só o que este PR acrescentou (base origin/${BASE_REF})"
+          fi
+          golangci-lint "${args[@]}"
+
+      - name: go test -race
+        id: test
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          TAGS: ${{ inputs.tags-de-teste }}
+        run: |
+          set -euo pipefail
+          go test -race -tags "$TAGS" -covermode=atomic -coverprofile="${RUNNER_TEMP}/coverage.out" ./...
+
+      - name: Cobertura do código novo
+        id: cobertura
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.test.outcome != 'skipped' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MINIMA: ${{ inputs.cobertura-minima }}
+          DIRETORIO: ${{ inputs.diretorio }}
+        run: |
+          set -euo pipefail
+          perfil="${RUNNER_TEMP}/coverage.out"
+          if [ ! -s "$perfil" ]; then
+            echo "::warning::sem perfil de cobertura (os testes não chegaram a rodar)"
+            exit 0
+          fi
+          modulo=$(go list -m)
+          prefixo="${DIRETORIO#./}"; prefixo="${prefixo%/}"; [ "$prefixo" = "." ] && prefixo=""
+          # Arquivos .go que o PR mudou, sem teste, relativos ao módulo.
+          git diff --name-only --diff-filter=AM "$BASE_SHA" "$HEAD_SHA" -- '*.go' \
+            | grep -v '_test\.go$' \
+            | { if [ -n "$prefixo" ]; then grep "^${prefixo}/" | sed "s#^${prefixo}/##"; else cat; fi; } \
+            > "${RUNNER_TEMP}/mudados.txt" || true
+          if [ ! -s "${RUNNER_TEMP}/mudados.txt" ]; then
+            echo "nenhum arquivo .go de código mudou neste PR"
+            exit 0
+          fi
+          awk -v mod="$modulo/" -v lista="${RUNNER_TEMP}/mudados.txt" -v minima="$MINIMA" '
+            BEGIN { while ((getline l < lista) > 0) quer[l]=1 }
+            NR==1 { next }
+            {
+              split($1, a, ":"); f=a[1]; sub("^" mod, "", f)
+              if (!(f in quer)) next
+              k=f SUBSEP a[2]
+              if (k in visto) { if ($3>0) cob[k]=1; next }
+              visto[k]=1; stm[k]=$2; cob[k]=($3>0)
+            }
+            END {
+              print "## Cobertura do código novo"; print ""
+              for (k in visto) { split(k, p, SUBSEP); t[p[1]]+=stm[k]; if (cob[k]) c[p[1]]+=stm[k] }
+              print "| Arquivo | Cobertura |"; print "|---|---|"
+              for (f in t) { tot+=t[f]; ctot+=c[f]; printf "| %s | %.1f%% |\n", f, 100*c[f]/t[f] }
+              for (f in quer) if (!(f in t)) printf "| %s | sem teste que passe por ele |\n", f
+              pct = tot ? 100*ctot/tot : 0
+              printf "\n**Total dos arquivos mudados: %.1f%%** (mínimo: %s%%)\n", pct, minima
+              if (minima > 0 && pct < minima) { print "::error::cobertura do código novo abaixo do mínimo" > "/dev/stderr"; exit 1 }
+            }' "$perfil" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Resumo
+        if: always()
+        env:
+          R_GOFMT: ${{ steps.gofmt.outcome }}
+          R_VET: ${{ steps.vet.outcome }}
+          R_LINT: ${{ steps.lint.outcome }}
+          R_TEST: ${{ steps.test.outcome }}
+          R_COB: ${{ steps.cobertura.outcome }}
+          AVISO: ${{ inputs.modo-aviso }}
+        run: |
+          r() { case "$1" in success) echo "ok";; skipped|"") echo "não rodou";; *) echo "**falhou**";; esac; }
+          {
+            echo "## go-ci"
+            [ "$AVISO" = "true" ] && echo "_Modo aviso: as falhas aparecem aqui, mas não reprovam._"
+            echo ""
+            echo "| Passo | Resultado |"
+            echo "|---|---|"
+            echo "| gofmt | $(r "$R_GOFMT") |"
+            echo "| go vet | $(r "$R_VET") |"
+            echo "| golangci-lint | $(r "$R_LINT") |"
+            echo "| go test -race | $(r "$R_TEST") |"
+            echo "| cobertura do código novo | $(r "$R_COB") |"
+          } >> "$GITHUB_STEP_SUMMARY"

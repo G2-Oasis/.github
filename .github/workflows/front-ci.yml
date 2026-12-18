@@ -1,0 +1,141 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# front-ci.yml — portão comum dos fronts em Node (EP04-H1-T2)
+#
+# O que roda:
+#   1. npm ci            — com o token do GitHub Packages, porque os pacotes
+#                          @g2-oasis/* respondem 401 sem ele
+#   2. npm run validate  — o script que cada front define (lint, tipos, testes,
+#                          build); o nome do script é configurável
+#   3. Playwright de fumaça — só se `comando-fumaca` for informado
+#
+# Como chamar:
+#
+#   jobs:
+#     front:
+#       uses: G2-Oasis/.github/.github/workflows/front-ci.yml@main
+#       with:
+#         comando-fumaca: npx playwright test --grep @fumaca
+#       secrets: inherit
+#
+# Segredo opcional: NPM_PKG_TOKEN (leitura de pacotes do GitHub Packages). O
+# `.npmrc` do repositório precisa expandir `${NODE_AUTH_TOKEN}` no scope
+# @g2-oasis, como o Shell já faz.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: front-ci
+
+on:
+  workflow_call:
+    inputs:
+      diretorio:
+        description: Pasta do package.json, relativa à raiz do repositório
+        type: string
+        default: "."
+      versao-node:
+        description: Versão do Node
+        type: string
+        default: "22"
+      script-validacao:
+        description: Script do package.json que valida o front
+        type: string
+        default: validate
+      comando-fumaca:
+        description: Comando do Playwright de fumaça; vazio não roda
+        type: string
+        default: ""
+      modo-aviso:
+        description: Mostra os problemas sem reprovar (modo da migração)
+        type: boolean
+        default: false
+    secrets:
+      NPM_PKG_TOKEN:
+        description: Token de leitura do GitHub Packages (@g2-oasis/*)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  front:
+    name: npm ci · validate · fumaça
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.diretorio }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Instala o Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.versao-node }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.diretorio }}/package-lock.json
+
+      - name: npm ci
+        id: setup
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PKG_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && grep -q '@g2-oasis' package.json; then
+            echo "::warning::o package.json usa @g2-oasis/* e o NPM_PKG_TOKEN não chegou: o npm ci vai responder 401"
+          fi
+          npm ci
+
+      - name: npm run ${{ inputs.script-validacao }}
+        id: validate
+        continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          SCRIPT: ${{ inputs.script-validacao }}
+        run: |
+          if [ "$(npm pkg get "scripts.${SCRIPT}")" = "{}" ]; then
+            echo "::error::o package.json não tem o script \"${SCRIPT}\". Crie o script (lint, tipos, testes e build) ou informe outro em script-validacao."
+            exit 1
+          fi
+          npm run "$SCRIPT"
+
+      - name: Instala o navegador do Playwright
+        if: ${{ !cancelled() && inputs.comando-fumaca != '' && steps.setup.outcome == 'success' }}
+        run: npx playwright install --with-deps chromium
+
+      - name: Playwright de fumaça
+        id: fumaca
+        if: ${{ !cancelled() && inputs.comando-fumaca != '' && steps.setup.outcome == 'success' }}
+        continue-on-error: ${{ inputs.modo-aviso }}
+        env:
+          COMANDO: ${{ inputs.comando-fumaca }}
+        run: bash -c "$COMANDO"
+
+      - name: Guarda o relatório do Playwright
+        if: ${{ !cancelled() && steps.fumaca.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report
+          path: |
+            ${{ inputs.diretorio }}/playwright-report
+            ${{ inputs.diretorio }}/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Resumo
+        if: always()
+        env:
+          R_SETUP: ${{ steps.setup.outcome }}
+          R_VALIDATE: ${{ steps.validate.outcome }}
+          R_FUMACA: ${{ steps.fumaca.outcome }}
+          AVISO: ${{ inputs.modo-aviso }}
+        run: |
+          r() { case "$1" in success) echo "ok";; skipped|"") echo "não rodou";; *) echo "**falhou**";; esac; }
+          {
+            echo "## front-ci"
+            [ "$AVISO" = "true" ] && echo "_Modo aviso: as falhas aparecem aqui, mas não reprovam._"
+            echo ""
+            echo "| Passo | Resultado |"
+            echo "|---|---|"
+            echo "| npm ci | $(r "$R_SETUP") |"
+            echo "| validate | $(r "$R_VALIDATE") |"
+            echo "| Playwright de fumaça | $(r "$R_FUMACA") |"
+          } >> "$GITHUB_STEP_SUMMARY"
